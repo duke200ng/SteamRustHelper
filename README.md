@@ -3,6 +3,9 @@ Unofficial Rust replacement for steamwebhelper.exe.
 Has the same function as the mini gameslist bundled with steam, lists your installed games and lets you launch them, without the extensive RAM and CPU usage WebHelper is known for.
 Should help a lot in low-end machines.
 
+<img src="images/games-list.png" width="420" alt="The games list with search, an installed-only filter, and Exit Steam and Launch buttons">
+<img src="images/menu.png" width="360" alt="The menu that restarts, starts or exits Steam">
+
 # Requirements
 x86-64 Windows, with a Steam account already in place (currently does not support logging in)
 
