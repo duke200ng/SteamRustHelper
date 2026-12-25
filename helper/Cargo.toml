@@ -1,0 +1,18 @@
+[package]
+name = "minimal-webhelper"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal games list that stands in for Steam's webhelper"
+license = "MIT"
+publish = false
+
+[lib]
+name = "minimal_webhelper"
+
+[[bin]]
+name = "SteamRustHelper"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake-steam"
+path = "tests/fake_steam/steam.rs"
