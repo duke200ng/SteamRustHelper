@@ -252,7 +252,7 @@ fn startup_finishes_even_if_the_library_stays_loading() {
         s.tick(now + std::time::Duration::from_secs(9))
             .records
             .len(),
-        4
+        5
     );
     assert!(s
         .tick(now + std::time::Duration::from_secs(20))

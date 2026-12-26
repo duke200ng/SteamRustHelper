@@ -76,6 +76,7 @@ struct Steam {
     master: Stream,
     client: (Stream, Stream),
     callbacks: HashMap<String, u64>,
+    in_progress: Vec<Js>,
     log: PathBuf,
 }
 
@@ -194,6 +195,7 @@ impl Steam {
             master,
             client,
             callbacks: HashMap::new(),
+            in_progress: Vec::new(),
             log: dir.join("webhelper_minimal.txt"),
         }
     }
@@ -312,6 +314,8 @@ impl Steam {
         };
         let setting = resolve(self.expect("WebChat.GetSignIntoFriendsOnStart"));
         self.resolve(setting, &[Js::Bool(true)]);
+        let active = resolve(self.expect("Apps.GetActiveGameActions"));
+        self.resolve(active, &[Js::Array(self.in_progress.clone())]);
         let connection = resolve(self.expect("SharedConnection.AllocateSharedConnection"));
         self.resolve(connection, &[Js::Uint(9)]);
         let args = self.expect("SharedConnection.RegisterOnLogonInfoChanged");
@@ -432,6 +436,41 @@ impl Drop for Steam {
             );
         }
     }
+}
+
+#[test]
+fn shows_first_launch_setup() {
+    let _screen = SCREEN.read().unwrap_or_else(PoisonError::into_inner);
+    let mut s = Steam::start();
+    s.in_progress = vec![Js::Object(vec![
+        ("nGameActionID".into(), Js::Uint(1)),
+        ("gameid".into(), Js::str("400")),
+        ("strActionName".into(), Js::str("LaunchApp")),
+        ("strTaskName".into(), Js::str("RunningInstallScript")),
+        ("strTaskDetails".into(), Js::str(".NET 4.5.2")),
+    ])];
+    s.sign_in();
+    s.wait_rows(&["alpha", "Portal"]);
+    let installing = "first-time setup, installing .NET 4.5.2";
+    s.login_state(5);
+    s.wait_status(&format!("Starting Portal (0:03): {installing}"));
+    s.wait_status(&format!("Starting Portal (0:04): {installing}"));
+    s.action("TaskChange", &["ProcessingShaderCache", ""]);
+    let args = s.expect("Apps.GetGameActionDetails");
+    let [Js::Int(1), Js::Function(details)] = args[..] else {
+        panic!("{args:?}")
+    };
+    let progress = Js::Object(vec![
+        ("nGameActionID".into(), Js::Uint(1)),
+        ("strNumDone".into(), Js::str("30")),
+        ("strNumTotal".into(), Js::str("120")),
+    ]);
+    s.resolve(details, &[progress]);
+    s.wait_status("preparing shaders, 25%");
+    s.action("TaskChange", &["CreatingProcess", ""]);
+    s.wait_status("opening the game");
+    s.event("Apps.RegisterForGameActionEnd", &[Js::Uint(1)]);
+    s.wait_status("Portal was not started");
 }
 
 #[test]

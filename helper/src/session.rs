@@ -32,6 +32,8 @@ const LIBRARY_WAIT: Duration = Duration::from_secs(8);
 const STOP_WAIT: Duration = Duration::from_secs(20);
 const RUNNING: [u64; 2] = [4, 36];
 
+const SHOW_TIME_AFTER: u64 = 3;
+
 const EXIT_ACTION: i64 = -1;
 const STOP_GAME: &str = "stop";
 const LEAVE_GAME: &str = "leave";
@@ -162,13 +164,63 @@ enum Callback {
     LaunchOptions { action: i64, appid: u32 },
     Eulas { action: i64, appid: u32 },
     LoadFailed { action: i64, what: &'static str },
+    ActiveActions,
+    ActionDetails,
     FriendsSetting,
     FriendsConnection,
     FriendsLogon { connection: i32 },
     Ignored,
 }
 
+struct Launch {
+    action: i64,
+    gameid: String,
+    task: String,
+    details: String,
+    percent: Option<i64>,
+    since: Option<Instant>,
+    seconds: u64,
+}
+
+impl Launch {
+    fn downloads(&self) -> bool {
+        matches!(
+            self.task.as_str(),
+            "DownloadingDepots" | "DownloadingWorkshop" | "ProcessingShaderCache"
+        )
+    }
+
+    fn text(&self, name: &str) -> String {
+        let mut text = format!("Starting {name}");
+        if self.seconds >= SHOW_TIME_AFTER {
+            text += &format!(" ({}:{:02})", self.seconds / 60, self.seconds % 60);
+        }
+        let step = match self.task.as_str() {
+            "" => return text,
+            "RunningInstallScript" if self.details.is_empty() => {
+                "first-time setup, can take minutes".to_owned()
+            }
+            "RunningInstallScript" => format!("first-time setup, installing {}", self.details),
+            "UpdatingAppInfo" => "updating game information".to_owned(),
+            "SynchronizingCloud" => "syncing saves".to_owned(),
+            "SynchronizingControllerConfig" => "syncing controller settings".to_owned(),
+            "DownloadingDepots" => "downloading files".to_owned(),
+            "DownloadingWorkshop" => "downloading workshop items".to_owned(),
+            "ProcessingShaderCache" => "preparing shaders".to_owned(),
+            "CreatingProcess" => "opening the game".to_owned(),
+            "WaitingGameWindow" => "waiting for the game window".to_owned(),
+            task => spaced(task),
+        };
+        text += &format!(": {step}");
+        if let (true, Some(percent)) = (self.downloads(), self.percent) {
+            text += &format!(", {percent}%");
+        }
+        text
+    }
+}
+
 pub struct Session {
+    launch: Option<Launch>,
     main: Option<(u32, Instant)>,
     offered: HashSet<String>,
     started: bool,
@@ -276,6 +328,7 @@ impl Default for Session {
             waiting: HashMap::new(),
             shutdown: None,
             running: BTreeMap::new(),
+            launch: None,
             status_shows_running: false,
             friends_online: false,
             stopping: None,
@@ -288,6 +341,59 @@ impl Session {
     fn status(&mut self, s: impl Into<String>) {
         self.status_shows_running = false;
         self.out.events.push(Event::Status(s.into()));
+    }
+
+    fn show_launch(&mut self) {
+        if let Some(l) = &self.launch {
+            self.status(l.text(&self.game_name(&l.gameid)));
+        }
+    }
+
+    fn launch_step(&mut self, action: i64, gameid: &str, task: &str, details: &str) {
+        let launch = match self.launch.take().filter(|l| l.action == action) {
+            Some(l) => Launch {
+                percent: l.percent.filter(|_| l.task == task),
+                task: task.to_owned(),
+                details: details.to_owned(),
+                ..l
+            },
+            None => Launch {
+                action,
+                gameid: gameid.to_owned(),
+                task: task.to_owned(),
+                details: details.to_owned(),
+                percent: None,
+                since: None,
+                seconds: 0,
+            },
+        };
+        self.launch = Some(launch);
+        self.show_launch();
+    }
+
+    fn end_launch(&mut self, action: i64) -> Option<Launch> {
+        self.launch.take_if(|l| l.action == action)
+    }
+
+    fn time_launch(&mut self, now: Instant) {
+        let closing = self.stopping.is_some() || self.shutdown.is_some_and(|s| s.0 != 0);
+        let Some(l) = self.launch.as_mut().filter(|_| !closing) else {
+            return;
+        };
+        let since = *l.since.get_or_insert(now);
+        let seconds = now.saturating_duration_since(since).as_secs();
+        if seconds == l.seconds {
+            return;
+        }
+        l.seconds = seconds;
+        let (action, downloads) = (l.action, l.downloads());
+        if seconds >= SHOW_TIME_AFTER {
+            self.show_launch();
+        }
+        if downloads {
+            let f = self.function(Callback::ActionDetails);
+            self.call("Apps.GetGameActionDetails", &[Js::Int(action as i32), f]);
+        }
     }
 
     fn call(&mut self, name: &str, args: &[Js]) {
@@ -398,6 +504,7 @@ impl Session {
             }
             self.announce();
         }
+        self.time_launch(now);
         if let Some(since) = self.stopping {
             if self.running.is_empty() {
                 self.out.log.push("the running games ended".to_owned());
@@ -431,6 +538,12 @@ impl Session {
                 Callback::FriendsSetting,
                 Callback::Ignored,
             );
+            self.call_promise(
+                "Apps.GetActiveGameActions",
+                &[],
+                Callback::ActiveActions,
+                Callback::Ignored,
+            );
         }
     }
 
@@ -451,6 +564,8 @@ impl Session {
             Callback::LaunchOptions { .. }
                 | Callback::Eulas { .. }
                 | Callback::LoadFailed { .. }
+                | Callback::ActiveActions
+                | Callback::ActionDetails
                 | Callback::FriendsSetting
                 | Callback::FriendsConnection
                 | Callback::Ignored
@@ -460,7 +575,7 @@ impl Session {
         match callback {
             Callback::LoginState => {
                 let state = args.get(1)?.as_int()?;
-                self.login = state;
+                let before = std::mem::replace(&mut self.login, state);
                 self.can_skip = args.get(6) == Some(&Js::Bool(true));
                 self.out.log.push(format!(
                     "login state {state}, can skip loading: {}",
@@ -473,7 +588,11 @@ impl Session {
                     WAITING_FOR_SERVER => self.status("Signing in"),
                     LOADING_LIBRARY => self.status("Loading the library"),
                     LOGGED_ON => {
-                        self.status("Signed in");
+                        if self.launch.is_some() {
+                            self.show_launch();
+                        } else if before != LOGGED_ON {
+                            self.status("Signed in");
+                        }
                         self.announce();
                     }
                     SHUTTING_DOWN => self.status("Closing Steam"),
@@ -481,6 +600,45 @@ impl Session {
                 }
             }
             Callback::Ignored => {}
+            Callback::ActiveActions => {
+                for a in args.first()?.items() {
+                    let field = |name| a.get(name).and_then(Js::as_str).unwrap_or("");
+                    if let (None, "LaunchApp", Some(id)) = (
+                        &self.launch,
+                        field("strActionName"),
+                        a.get("nGameActionID").and_then(Js::as_int),
+                    ) {
+                        self.out
+                            .log
+                            .push("a launch was already in progress".to_owned());
+                        self.launch_step(
+                            id,
+                            field("gameid"),
+                            field("strTaskName"),
+                            field("strTaskDetails"),
+                        );
+                    }
+                }
+            }
+            Callback::ActionDetails => {
+                let number = |name| match args.first()?.get(name)? {
+                    Js::Str(s) => s.parse::<i64>().ok(),
+                    v => v.as_int(),
+                };
+                let (id, done, total) = (
+                    number("nGameActionID"),
+                    number("strNumDone").unwrap_or(0),
+                    number("strNumTotal").unwrap_or(0),
+                );
+                if let Some(l) = self
+                    .launch
+                    .as_mut()
+                    .filter(|l| id.is_none_or(|i| i == l.action))
+                {
+                    l.percent = (total > 0 && (0..=total).contains(&done))
+                        .then_some((done as f64 * 100.0 / total as f64) as i64);
+                }
+            }
             Callback::FriendsSetting => {
                 if args.first() == Some(&Js::Bool(true)) {
                     self.call_promise(
@@ -520,19 +678,20 @@ impl Session {
                 self.overview(b)?;
             }
             Callback::ActionStart => {
-                let name = self.game_name(string(1)?);
-                self.status(format!("Starting {name}"));
+                self.launch_step(action?, string(1)?, "", "");
             }
             Callback::TaskChange => {
-                let (name, task) = (self.game_name(string(1)?), string(3)?.to_owned());
+                let (gameid, task) = (string(1)?, string(3)?.to_owned());
                 self.out.log.push(format!("launch task {task}"));
                 match task.as_str() {
                     "Completed" => {
+                        self.end_launch(action?);
+                        let name = self.game_name(gameid);
                         self.status(format!("{name} is running"));
                         self.status_shows_running = true;
                     }
-                    "Failed" => {}
-                    _ => self.status(format!("Starting {name}: {}", spaced(&task))),
+                    "Failed" => drop(self.end_launch(action?)),
+                    _ => self.launch_step(action?, gameid, &task, string(4).unwrap_or("")),
                 }
             }
             Callback::UserRequest => {
@@ -542,6 +701,7 @@ impl Session {
             Callback::ShowError => {
                 let (name, error) = (self.game_name(string(1)?), string(3)?.to_owned());
                 self.out.log.push(format!("launch error {error}"));
+                self.end_launch(action?);
                 let number = error
                     .strip_prefix("AppError_")
                     .and_then(|n| n.parse::<usize>().ok());
@@ -557,7 +717,12 @@ impl Session {
                 self.status_shows_running = number == Some(APP_RUNNING);
             }
             Callback::ActionEnd => {
-                self.waiting.remove(&action?);
+                let action = action?;
+                self.waiting.remove(&action);
+                if let Some(l) = self.end_launch(action) {
+                    let name = self.game_name(&l.gameid);
+                    self.status(format!("{name} was not started"));
+                }
             }
             Callback::ShutdownState => {
                 let (state, appid) = (action?, args.get(1)?.as_int()?);
@@ -857,6 +1022,7 @@ impl Session {
 
     fn shut_down(&mut self) {
         self.stopping = None;
+        self.launch = None;
         self.status("Closing Steam");
         self.call("User.StartShutdown", &[Js::Bool(true)]);
     }
