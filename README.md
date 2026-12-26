@@ -7,7 +7,7 @@ Should help a lot in low-end machines.
 <img src="images/menu.png" width="360" alt="The menu that restarts, starts or exits Steam">
 
 # Requirements
-x86-64 Windows, with a Steam account already in place (currently does not support logging in)
+x86-64 or ARM64 Windows, with a Steam account already in place (currently does not support logging in)
 
 # Usage
 Installer asks for steamwebhelper.exe path, adds shortcuts and uninstall options.
