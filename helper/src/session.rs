@@ -29,6 +29,7 @@ const APP_TYPE_APPLICATION: u64 = 2;
 const LAUNCH_SOURCE: i32 = 100;
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 const LIBRARY_WAIT: Duration = Duration::from_secs(8);
+const FRIENDS_RETRY: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = Duration::from_secs(20);
 const RUNNING: [u64; 2] = [4, 36];
 
@@ -169,6 +170,7 @@ enum Callback {
     FriendsSetting,
     FriendsConnection,
     FriendsLogon { connection: i32 },
+    Rejected { what: &'static str },
     Ignored,
 }
 
@@ -234,6 +236,8 @@ pub struct Session {
     shutdown: Option<(i64, i64, bool)>,
     running: BTreeMap<u32, App>,
     status_shows_running: bool,
+    friends_asked: Option<Instant>,
+    friends_settled: bool,
     friends_online: bool,
     stopping: Option<Instant>,
     waiting: HashMap<i64, String>,
@@ -330,6 +334,8 @@ impl Default for Session {
             running: BTreeMap::new(),
             launch: None,
             status_shows_running: false,
+            friends_asked: None,
+            friends_settled: false,
             friends_online: false,
             stopping: None,
             out: Output::default(),
@@ -505,6 +511,7 @@ impl Session {
             self.announce();
         }
         self.time_launch(now);
+        self.sign_in_to_friends(now);
         if let Some(since) = self.stopping {
             if self.running.is_empty() {
                 self.out.log.push("the running games ended".to_owned());
@@ -521,6 +528,28 @@ impl Session {
         std::mem::take(&mut self.out)
     }
 
+    fn sign_in_to_friends(&mut self, now: Instant) {
+        if self.login != LOGGED_ON || self.friends_settled {
+            return;
+        }
+        if let Some(asked) = self.friends_asked {
+            if now.saturating_duration_since(asked) < FRIENDS_RETRY {
+                return;
+            }
+            self.out
+                .log
+                .push("no answer about friends, asking again".to_owned());
+        }
+        self.friends_asked = Some(now);
+        let what = "the friends setting";
+        self.call_promise(
+            "WebChat.GetSignIntoFriendsOnStart",
+            &[],
+            Callback::FriendsSetting,
+            Callback::Rejected { what },
+        );
+    }
+
     fn announce(&mut self) {
         if !self.announced {
             self.announced = true;
@@ -530,12 +559,6 @@ impl Session {
                 "UI.NotifyStartupPainted",
                 &args,
                 Callback::Ignored,
-                Callback::Ignored,
-            );
-            self.call_promise(
-                "WebChat.GetSignIntoFriendsOnStart",
-                &[],
-                Callback::FriendsSetting,
                 Callback::Ignored,
             );
             self.call_promise(
@@ -568,6 +591,7 @@ impl Session {
                 | Callback::ActionDetails
                 | Callback::FriendsSetting
                 | Callback::FriendsConnection
+                | Callback::Rejected { .. }
                 | Callback::Ignored
         ) {
             self.callbacks.remove(&handle);
@@ -639,15 +663,24 @@ impl Session {
                         .then_some((done as f64 * 100.0 / total as f64) as i64);
                 }
             }
+            Callback::Rejected { what } => {
+                self.out.log.push(format!("Steam rejected {what}"));
+            }
             Callback::FriendsSetting => {
+                if self.friends_settled {
+                    return Some(());
+                }
                 if args.first() == Some(&Js::Bool(true)) {
                     self.call_promise(
                         "SharedConnection.AllocateSharedConnection",
                         &[],
                         Callback::FriendsConnection,
-                        Callback::Ignored,
+                        Callback::Rejected {
+                            what: "the friends connection",
+                        },
                     );
                 } else {
+                    self.friends_settled = true;
                     self.out
                         .log
                         .push("signing in to friends is turned off".to_owned());
@@ -655,6 +688,9 @@ impl Session {
             }
             Callback::FriendsConnection => {
                 let connection = action? as i32;
+                if std::mem::replace(&mut self.friends_settled, true) {
+                    return Some(());
+                }
                 let f = self.function(Callback::FriendsLogon { connection });
                 self.call(
                     "SharedConnection.RegisterOnLogonInfoChanged",
@@ -663,10 +699,21 @@ impl Session {
             }
             Callback::FriendsLogon { connection } => {
                 let online = args.first()?.get("bLoggedOn") == Some(&Js::Bool(true));
+                self.out
+                    .log
+                    .push(format!("friends connection online: {online}"));
                 if online && !self.friends_online {
                     self.call(
                         "SharedConnection.SendMsg",
                         &[Js::Int(connection), Js::Str(base64(&online_status()))],
+                    );
+                    self.call_promise(
+                        "SharedConnection.SendMsgAndAwaitBinaryResponse",
+                        &[Js::Int(connection), Js::Str(base64(&persona_request()))],
+                        Callback::Ignored,
+                        Callback::Rejected {
+                            what: "the request for friends' states",
+                        },
                     );
                 }
                 self.friends_online = online;
@@ -1115,20 +1162,30 @@ impl Session {
     }
 }
 
+fn steam_message(kind: u32, header: Message, body: Message) -> Vec<u8> {
+    const PROTOBUF: u32 = 1 << 31;
+    let mut message = (kind | PROTOBUF).to_le_bytes().to_vec();
+    message.extend((header.0.len() as u32).to_le_bytes());
+    message.extend(header.0);
+    message.extend(body.0);
+    message
+}
+
+fn persona_request() -> Vec<u8> {
+    const SERVICE_METHOD: u32 = 151;
+    let header = Message::default().bytes(12, b"Chat.RequestFriendPersonaStates#1");
+    steam_message(SERVICE_METHOD, header, Message::default())
+}
+
 fn online_status() -> Vec<u8> {
     const CLIENT_CHANGE_STATUS: u32 = 716;
-    const PROTOBUF: u32 = 1 << 31;
-    const HEADER_LENGTH: u32 = 0;
     const ONLINE: u64 = 1;
     let body = Message::default()
         .int(1, ONLINE)
         .int(5, 0)
         .int(7, 1)
         .int(8, 0);
-    let mut message = (CLIENT_CHANGE_STATUS | PROTOBUF).to_le_bytes().to_vec();
-    message.extend(HEADER_LENGTH.to_le_bytes());
-    message.extend(body.0);
-    message
+    steam_message(CLIENT_CHANGE_STATUS, Message::default(), body)
 }
 
 fn appid_of(gameid: &str) -> u32 {

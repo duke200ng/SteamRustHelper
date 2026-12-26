@@ -252,7 +252,7 @@ fn startup_finishes_even_if_the_library_stays_loading() {
         s.tick(now + std::time::Duration::from_secs(9))
             .records
             .len(),
-        5
+        4
     );
     assert!(s
         .tick(now + std::time::Duration::from_secs(20))
@@ -411,6 +411,14 @@ fn friends_sign_in_matches_the_recorded_one() {
         panic!("no callback")
     };
     let calls = step(answer(changed, &[logon]));
+    let name = "SharedConnection.SendMsgAndAwaitBinaryResponse";
+    let request = arguments(&find_call(&calls, name))[1].to_vec();
+    assert!(
+        sent.iter()
+            .filter(|r| r.id == 113)
+            .any(|r| arguments(r).get(1) == Some(&&request[..])),
+        "the request for friends' states differs from Steam's"
+    );
     let real: Vec<Record> = sent
         .into_iter()
         .filter(|r| {
@@ -422,14 +430,46 @@ fn friends_sign_in_matches_the_recorded_one() {
         .filter(|r| Js::decode(arguments(r)[0]) == Some(Js::Int(3)))
         .collect();
     assert!(
-        !calls.is_empty() && calls == real,
+        !real.is_empty() && calls[..calls.len() - 1] == real,
         "the status differs from Steam's"
     );
 
     assert!(step(answer(changed, &[logon])).is_empty());
     let offline = Js::Object(vec![("bLoggedOn".into(), Js::Bool(false))]).encode();
     assert!(step(answer(changed, &[&offline])).is_empty());
-    assert_eq!(step(answer(changed, &[logon])).len(), 1);
+    assert_eq!(step(answer(changed, &[logon])).len(), 2);
+}
+
+#[test]
+fn friends_wait_for_sign_in_and_ask_again() {
+    let (mut s, mut h, _) = started();
+    let name = "WebChat.GetSignIntoFriendsOnStart";
+    let asks = |records: &[Record]| {
+        let called = |r: &&Record| r.body.windows(name.len()).any(|w| w == name.as_bytes());
+        records.iter().filter(called).count()
+    };
+    let now = Instant::now();
+    let after = |secs| now + std::time::Duration::from_secs(secs);
+    let state = [Js::str("user"), Js::Int(4), Js::Int(1)].map(|a| a.encode());
+    let state: Vec<&[u8]> = state.iter().map(Vec::as_slice).collect();
+    assert_eq!(asks(&s.receive(&answer(1, &state), &mut h, now).records), 0);
+    let calls = s.tick(after(9)).records;
+    find_call(&calls, "UI.NotifyAppInitialized");
+    assert_eq!(asks(&calls), 0);
+
+    let state = [Js::str("user"), Js::Int(5), Js::Int(1)].map(|a| a.encode());
+    let state: Vec<&[u8]> = state.iter().map(Vec::as_slice).collect();
+    let calls = s.receive(&answer(1, &state), &mut h, after(30)).records;
+    assert_eq!(asks(&calls), 1);
+    assert_eq!(asks(&s.tick(after(33)).records), 0);
+    let calls = s.tick(after(36)).records;
+    assert_eq!(asks(&calls), 1);
+    let off = answer(
+        resolve(&find_call(&calls, name)),
+        &[&Js::Bool(false).encode()],
+    );
+    s.receive(&off, &mut h, after(37));
+    assert_eq!(asks(&s.tick(after(60)).records), 0);
 }
 
 #[test]

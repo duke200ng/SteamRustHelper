@@ -312,10 +312,10 @@ impl Steam {
             Some(Js::Function(f)) => *f,
             _ => panic!("{args:?}"),
         };
-        let setting = resolve(self.expect("WebChat.GetSignIntoFriendsOnStart"));
-        self.resolve(setting, &[Js::Bool(true)]);
         let active = resolve(self.expect("Apps.GetActiveGameActions"));
         self.resolve(active, &[Js::Array(self.in_progress.clone())]);
+        let setting = resolve(self.expect("WebChat.GetSignIntoFriendsOnStart"));
+        self.resolve(setting, &[Js::Bool(true)]);
         let connection = resolve(self.expect("SharedConnection.AllocateSharedConnection"));
         self.resolve(connection, &[Js::Uint(9)]);
         let args = self.expect("SharedConnection.RegisterOnLogonInfoChanged");
@@ -328,6 +328,8 @@ impl Steam {
             self.expect("SharedConnection.SendMsg"),
             [Js::Int(9), Js::str("zAIAgAAAAAAIASgAOAFAAA==")]
         );
+        let states = self.expect("SharedConnection.SendMsgAndAwaitBinaryResponse");
+        assert_eq!(states[0], Js::Int(9));
     }
 
     fn overview(&self, m: Message) {
