@@ -1003,15 +1003,16 @@ fn parse_app(b: &[u8]) -> Option<Entry> {
             (7, Field::Int(v)) => kind = v,
             (41, Field::Bytes(v)) => gameid = text(v),
             (43, Field::Bytes(v)) => {
-                let (mut client, mut status) = (0, 0);
+                let (mut client, mut status, mut present) = (0, 0, false);
                 for (n, v) in fields(v)? {
                     match (n, v) {
                         (1, Field::Int(v)) => client = v,
                         (3, Field::Int(v)) => status = v,
-                        (6, Field::Int(1)) => installed = true,
+                        (6, Field::Int(v)) => present = v != 0,
                         _ => {}
                     }
                 }
+                installed |= client == 0 && present;
                 running |= client == 0 && RUNNING.contains(&status);
             }
             _ => {}

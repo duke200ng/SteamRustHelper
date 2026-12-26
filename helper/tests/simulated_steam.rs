@@ -145,6 +145,7 @@ fn create_browser(streams: &(Stream, Stream), request: u64) -> u32 {
 
 fn app(appid: u64, name: &str, kind: u64, owned: u64, installed: u64) -> Vec<u8> {
     let local = Message::default().int(6, installed).0;
+    let other_pc = Message::default().int(1, 7001).int(6, 1).0;
     Message::default()
         .int(1, appid)
         .bytes(2, name.as_bytes())
@@ -152,6 +153,7 @@ fn app(appid: u64, name: &str, kind: u64, owned: u64, installed: u64) -> Vec<u8>
         .int(5, owned)
         .int(7, kind)
         .bytes(43, &local)
+        .bytes(43, &other_pc)
         .0
 }
 
